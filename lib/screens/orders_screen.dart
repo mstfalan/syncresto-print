@@ -45,6 +45,10 @@ class _OrdersScreenState extends State<OrdersScreen> {
   Map<String, int> _queueSummary = {'pending': 0, 'failed': 0, 'completed': 0};
   UpdateInfo? _updateInfo;
 
+  // Yazıcısı atanmamış ürün uyarıları (üst şerit) — en yeni başta, en fazla son 3 sipariş.
+  static const int _maxUnassignedWarnings = 3;
+  final List<_UnassignedWarning> _unassignedWarnings = [];
+
   @override
   void initState() {
     super.initState();
@@ -244,71 +248,103 @@ class _OrdersScreenState extends State<OrdersScreen> {
     );
   }
 
+  // v1.4.1 — Yazıcısı atanmamış ürün uyarısı artık MODAL DEĞİL (Mustafa: personel her
+  // siparişte "Tamam"a basmak zorunda kalıyordu, müşteri bekliyordu). Sayfa üstünde
+  // engellemeyen sarı şerit; X ile kapanır, yeni uyarı gelince içerik güncellenir.
+  // YALNIZ gösterim değişti — tetikleme/log/fiş akışı order_service.dart'ta aynen duruyor.
+  // Güncelleme uyarısı (ScaffoldMessenger MaterialBanner) ile ayrı state: birbirini ezmez.
   void _onUnassignedItems(Map<String, dynamic> payload) {
     if (!mounted) return;
     final orderNumber = payload['orderNumber']?.toString() ?? '';
     final unassigned = (payload['unassignedItems'] as List?) ?? [];
     if (unassigned.isEmpty) return;
 
-    showDialog(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: Row(children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(color: const Color(0xFFFEF3C7), borderRadius: BorderRadius.circular(8)),
-            child: const Icon(Icons.warning_amber_rounded, color: Color(0xFFD97706)),
-          ),
-          const SizedBox(width: 12),
-          const Expanded(child: Text('Yazıcı Atanmamış Ürün')),
-        ]),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
+    // Aynı ürün adı tek satır (adetler toplanır) — şerit kısa kalsın.
+    final qtyByName = <String, num>{};
+    for (final item in unassigned) {
+      final m = item is Map ? item.cast<String, dynamic>() : <String, dynamic>{};
+      final name = (m['product_name'] ?? m['name'] ?? '?').toString();
+      final qty = num.tryParse((m['quantity'] ?? 1).toString()) ?? 1;
+      qtyByName[name] = (qtyByName[name] ?? 0) + qty;
+    }
+    final lines = qtyByName.entries.map((e) {
+      final q = e.value;
+      final qText = q == q.roundToDouble() ? q.toInt().toString() : q.toString();
+      return '${qText}x ${e.key}';
+    }).toList();
+
+    setState(() {
+      // Aynı sipariş yeniden gelirse (tekrar yazdırma) eskisinin yerine geçer.
+      _unassignedWarnings.removeWhere((w) => w.orderNumber == orderNumber);
+      _unassignedWarnings.insert(
+        0,
+        _UnassignedWarning(orderNumber: orderNumber, itemCount: unassigned.length, lines: lines),
+      );
+      // Birikmesin: yalnız son siparişler.
+      if (_unassignedWarnings.length > _maxUnassignedWarnings) {
+        _unassignedWarnings.removeRange(_maxUnassignedWarnings, _unassignedWarnings.length);
+      }
+    });
+  }
+
+  void _dismissUnassignedWarnings() {
+    if (!mounted) return;
+    setState(() => _unassignedWarnings.clear());
+  }
+
+  Widget _buildUnassignedStrip() {
+    const textColor = Color(0xFF92400E);
+    return Material(
+      color: const Color(0xFFFEF3C7),
+      child: Container(
+        width: double.infinity,
+        decoration: const BoxDecoration(
+          border: Border(bottom: BorderSide(color: Color(0xFFFCD34D))),
+        ),
+        padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+        child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Sipariş #$orderNumber içinde ${unassigned.length} ürünün yazıcısı atanmamış:',
-                style: const TextStyle(fontSize: 14)),
-            const SizedBox(height: 10),
-            Container(
-              constraints: const BoxConstraints(maxHeight: 200),
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: unassigned.map((item) {
-                    final m = item is Map ? item.cast<String, dynamic>() : <String, dynamic>{};
-                    final qty = m['quantity'] ?? 1;
-                    final name = m['product_name'] ?? m['name'] ?? '?';
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: Text('• $qty x $name', style: const TextStyle(fontSize: 13)),
-                    );
-                  }).toList(),
-                ),
-              ),
+            const Padding(
+              padding: EdgeInsets.only(top: 2),
+              child: Icon(Icons.warning_amber_rounded, color: Color(0xFFD97706), size: 20),
             ),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(color: const Color(0xFFFEF3C7), borderRadius: BorderRadius.circular(6)),
-              child: const Row(
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(Icons.info_outline, size: 16, color: Color(0xFF92400E)),
-                  SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'panel.syncresto.com → POS → Ürünler sayfasından bu ürünlere yazıcı atayın.',
-                      style: TextStyle(fontSize: 12, color: Color(0xFF92400E), height: 1.4),
+                  for (final w in _unassignedWarnings)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Text.rich(
+                        TextSpan(children: [
+                          TextSpan(
+                            text: 'Sipariş #${w.orderNumber} içinde ${w.itemCount} ürünün yazıcısı atanmamış: ',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          TextSpan(text: w.summary),
+                        ]),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13, color: textColor, height: 1.3),
+                      ),
                     ),
+                  const Text(
+                    'panel.syncresto.com → POS → Ürünler sayfasından bu ürünlere yazıcı atayın.',
+                    style: TextStyle(fontSize: 12, color: textColor, height: 1.3),
                   ),
                 ],
               ),
             ),
+            IconButton(
+              tooltip: 'Kapat',
+              icon: const Icon(Icons.close, size: 18, color: textColor),
+              visualDensity: VisualDensity.compact,
+              onPressed: _dismissUnassignedWarnings,
+            ),
           ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Tamam')),
-        ],
       ),
     );
   }
@@ -687,7 +723,11 @@ class _OrdersScreenState extends State<OrdersScreen> {
           ),
         ],
       ),
-      body: _loading
+      body: Column(
+        children: [
+          if (_unassignedWarnings.isNotEmpty) _buildUnassignedStrip(),
+          Expanded(
+            child: _loading
         ? const Center(child: CircularProgressIndicator())
         : _orders.isEmpty
           ? const Center(
@@ -718,7 +758,26 @@ class _OrdersScreenState extends State<OrdersScreen> {
                 ),
               ),
             ),
+          ),
+        ],
+      ),
     );
+  }
+}
+
+/// Üst şeritte gösterilen tek bir "yazıcısı atanmamış ürün" uyarısı (sipariş başına bir kayıt).
+class _UnassignedWarning {
+  static const int _maxLines = 6;
+
+  final String orderNumber;
+  final int itemCount;
+  final List<String> lines; // "2x Muzlu Rulo" — ürün adına göre tekilleştirilmiş
+
+  const _UnassignedWarning({required this.orderNumber, required this.itemCount, required this.lines});
+
+  String get summary {
+    if (lines.length <= _maxLines) return lines.join(', ');
+    return '${lines.take(_maxLines).join(', ')} +${lines.length - _maxLines} ürün daha';
   }
 }
 
